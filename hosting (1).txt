@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""
+Python ZIP Hosting Panel - Flask + psutil + requests (single file, Python 3.8+)
+
+The PANEL itself needs its dependencies - install them first:
+  pip install -r requirements.txt
+  ADMIN_PASSWORD=yourpassword PORT=8080 python3 hosting.py
+  # or on a VPS: gunicorn -w 1 --threads 8 -b 0.0.0.0:8080 hosting:app
+Then open http://localhost:8080
+
+HOSTED bots need NO requirements.txt: on Start, all their .py files are
+scanned (ast) for imports, missing third-party libraries are auto-installed
+(pip) into the project venv. If running code still hits ModuleNotFoundError,
+that library is installed automatically and the bot auto-restarts (max 12).
+
+Features:
+- ZIP upload, safe extraction (zip-slip protected), project dashboard
+- File manager: file count, list / view / add / delete files per project
+- Start / Stop / Restart per bot, Stop All Bots (psutil process management,
+  with CPU / RAM status per running bot)
+- Web-bot health check via requests (shows the HTTP status of web bots)
+- Per-project venv, entry auto-detect (main.py/app.py/bot.py/index.py/run.py),
+  PORT env assigned per project (8101, 8102, ...), live logs
+- Admin password login (env ADMIN_PASSWORD, default: admin123 - CHANGE IT)
+- requirements.txt inside a hosted project is honoured if present (optional)
+"""
+import os, sys, re, json, time, zipfile, hashlib, secrets, signal, shutil, subprocess, threading, ast
+from html import escape
+from urllib.parse import quote, unquote
+
+import psutil
+import requests
+from flask import Flask, request, session, redirect, url_for, Response
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(BASE, "hosted_projects")
+os.makedirs(DATA, exist_ok=True)
+PANEL_PORT = int(os.environ.get("PORT", "8080"))
+def _load_admin_password():
+    pw = os.environ.get("ADMIN_PASSWORD")
+    if pw:
+        return pw
+    try:
+        with open(os.path.join(BASE, ".admin_password")) as f:
+            pw = f.read().strip()
+        if pw:
+            return pw
+    except Exception:
+        pass
+    return "admin123"
+ADMIN_PASSWORD = _load_admin_password()
+MAX_ZIP = 100 * 1024 * 1024
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config["MAX_CONTENT_LENGTH"] = MAX_ZIP
+INTERNAL_FILES = {"meta.json", "run.log", "upload.zip"}
+
+try:
+    STDLIB = set(sys.stdlib_module_names)
+except AttributeError:
+    STDLIB = set(sys.builtin_module_names) | {
+        "os", "sys", "re", "json", "time", "datetime", "math", "random", "threading", "subprocess",
+        "collections", "itertools", "functools", "typing", "pathlib", "io", "hashlib", "zipfile",
+        "urllib", "http", "email", "html", "ast", "signal", "shutil", "traceback", "logging",
+        "asyncio", "socket", "sqlite3", "csv", "configparser", "argparse", "glob", "tempfile"}
+
+IMPORT_TO_PIP = {
+    "telebot": "pyTelegramBotAPI", "PIL": "Pillow", "cv2": "opencv-python",
+    "yaml": "PyYAML", "dotenv": "python-dotenv", "bs4": "beautifulsoup4",
+    "telegram": "python-telegram-bot", "Crypto": "pycryptodome",
+    "Cryptodome": "pycryptodomex", "sklearn": "scikit-learn", "jwt": "PyJWT",
+    "serial": "pyserial", "usb": "pyusb", "docx": "python-docx", "pptx": "python-pptx",
+    "fitz": "PyMuPDF", "gi": "PyGObject", "MySQLdb": "mysqlclient",
+    "psycopg2": "psycopg2-binary", "googleapiclient": "google-api-python-client",
+    "dateutil": "python-dateutil", "socketio": "python-socketio",
+    "engineio": "python-engineio", "multipart": "python-multipart",
+    "magic": "python-magic", "slugify": "python-slugify", "nacl": "PyNaCl",
+    "OpenSSL": "pyOpenSSL", "yt_dlp": "yt-dlp", "discord": "discord.py",
+}
+
+def pip_name(mod):
+    return IMPORT_TO_PIP.get(mod, mod.replace("_", "-"))
+
+def slugify(name):
+    s = re.sub(r'[^a-zA-Z0-9_-]+', '-', os.path.splitext(name)[0]).strip('-').lower()
+    return s or ("project-" + secrets.token_hex(3))
+
+def meta_path(proj):
+    return os.path.join(DATA, proj, "meta.json")
+
+def load_meta(proj):
+    try:
+        with open(meta_path(proj)) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_meta(proj, m):
+    # Robust: never crash if the project dir was deleted / does not exist.
+    try:
+        os.makedirs(os.path.join(DATA, proj), exist_ok=True)
+        with open(meta_path(proj), "w") as f:
+            json.dump(m, f, indent=2)
+    except Exception:
+        pass
+
+def valid_proj(proj):
+    if not proj or "/" in proj or "\\" in proj or ".." in proj:
+        return False
+    pdir = os.path.realpath(os.path.join(DATA, proj))
+    return pdir.startswith(os.path.realpath(DATA) + os.sep) and os.path.isdir(pdir)
+
+def safe_join(pdir, rel):
+    if not rel:
+        return None
+    rel = rel.replace("\\", "/").lstrip("/")
+    target = os.path.realpath(os.path.join(pdir, rel))
+    base = os.path.realpath(pdir)
+    if target == base or target.startswith(base + os.sep):
+        return target
+    return None
+
+def list_project_files(proj):
+    pdir = os.path.join(DATA, proj)
+    out = []
+    if not os.path.isdir(pdir):
+        return out
+    for root, dirs, files in os.walk(pdir):
+        dirs[:] = [d for d in dirs if d not in (".venv", "__pycache__")]
+        for fn in sorted(files):
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, pdir)
+            if rel in INTERNAL_FILES:
+                continue
+            try:
+                size = os.path.getsize(full)
+            except Exception:
+                size = 0
+            out.append({"path": rel, "size": size})
+    out.sort(key=lambda x: x["path"])
+    return out
+
+def fmt_size(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return "%d B" % n if unit == "B" else "%.1f %s" % (n, unit)
+        n /= 1024.0
+    return "%.1f TB" % n
+
+# ---------- psutil process management ----------
+def proc_info(pid):
+    """Return dict with running/cpu/ram for a pid, using psutil (required)."""
+    info = {"running": False, "cpu": None, "ram_mb": None}
+    if not pid:
+        return info
+    try:
+        p = psutil.Process(int(pid))
+        if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+            info["running"] = True
+            try:
+                info["cpu"] = p.cpu_percent(interval=None)
+            except Exception:
+                pass
+            try:
+                info["ram_mb"] = round(p.memory_info().rss / (1024.0 * 1024.0), 1)
+            except Exception:
+                pass
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
+        pass
+    return info
+
+def kill_process_tree(pid):
+    """Terminate a bot and all its children with psutil, then force-kill."""
+    try:
+        parent = psutil.Process(int(pid))
+    except Exception:
+        return
+    try:
+        children = parent.children(recursive=True)
+    except Exception:
+        children = []
+    for child in children:
+        try:
+            child.terminate()
+        except Exception:
+            pass
+    try:
+        parent.terminate()
+    except Exception:
+        pass
+    try:
+        gone, alive = psutil.wait_procs(children + [parent], timeout=3)
+    except Exception:
+        alive = children + [parent]
+    for p in alive:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+def web_health(port):
+    """Health-check a hosted web bot with requests. Returns HTTP code or None."""
+    if not port:
+        return None
+    try:
+        r = requests.get("http://127.0.0.1:%d/" % int(port), timeout=1.5)
+        return r.status_code
+    except requests.RequestException:
+        return None
+    except Exception:
+        return None
+
+def list_projects(with_health=False):
+    out = []
+    if not os.path.isdir(DATA):
+        return out
+    for name in sorted(os.listdir(DATA)):
+        if os.path.isdir(os.path.join(DATA, name)):
+            m = load_meta(name)
+            info = proc_info(m.get("pid"))
+            item = {"name": name, "entry": m.get("entry", ""), "port": m.get("port"),
+                    "pid": m.get("pid"), "running": info["running"], "cpu": info["cpu"],
+                    "ram_mb": info["ram_mb"], "created": m.get("created", ""),
+                    "files": len(list_project_files(name)), "health": None}
+            if with_health and info["running"]:
+                item["health"] = web_health(m.get("port"))
+            out.append(item)
+    return out
+
+def next_port():
+    used = set(p["port"] for p in list_projects() if p.get("port"))
+    port = 8101
+    while port in used:
+        port += 1
+    return port
+
+def find_entry(proj_dir):
+    for cand in ["main.py", "app.py", "bot.py", "index.py", "run.py", "server.py"]:
+        if os.path.isfile(os.path.join(proj_dir, cand)):
+            return cand
+    for root, dirs, files in os.walk(proj_dir):
+        dirs[:] = [d for d in dirs if d not in (".venv", "__pycache__")]
+        for f in sorted(files):
+            if f.endswith(".py"):
+                return os.path.relpath(os.path.join(root, f), proj_dir)
+    return ""
+
+def safe_extract(zf, dest):
+    dest = os.path.realpath(dest)
+    for member in zf.infolist():
+        target = os.path.realpath(os.path.join(dest, member.filename))
+        if not (target == dest or target.startswith(dest + os.sep)):
+            raise ValueError("Unsafe path in zip: " + member.filename)
+        zf.extract(member, dest)
+
+# ---------- Auto-install libraries for hosted bots ----------
+def scan_imports(pdir):
+    mods = set(); local = set(); py_files = []
+    for root, dirs, files in os.walk(pdir):
+        dirs[:] = [d for d in dirs if d not in (".venv", "__pycache__")]
+        for f in files:
+            if f.endswith(".py"):
+                py_files.append(os.path.join(root, f)); local.add(os.path.splitext(f)[0])
+        for d in list(dirs):
+            if os.path.isfile(os.path.join(root, d, "__init__.py")):
+                local.add(d)
+    for path in py_files:
+        try:
+            tree = ast.parse(open(path, "rb").read())
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name:
+                        mods.add(a.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    continue
+                if node.module:
+                    mods.add(node.module.split(".")[0])
+    return mods, local
+
+def missing_modules(py, mods):
+    if not mods:
+        return []
+    code = ("import importlib.util, json, sys\n"
+            "mods = json.loads(sys.argv[1])\n"
+            "print(json.dumps([m for m in mods if importlib.util.find_spec(m) is None]))\n")
+    try:
+        r = subprocess.run([py, "-c", code, json.dumps(sorted(mods))],
+                           capture_output=True, text=True, timeout=60)
+        return json.loads(r.stdout.strip() or "[]")
+    except Exception:
+        return []
+
+def pip_install(py, packages, logf):
+    if not packages:
+        return True
+    logf.write("[hosting] Auto-installing: %s\n" % ", ".join(packages)); logf.flush()
+    try:
+        r = subprocess.run([py, "-m", "pip", "install"] + list(packages),
+                           stdout=logf, stderr=logf, timeout=900)
+        ok = (r.returncode == 0)
+    except Exception as e:
+        logf.write("[hosting] pip install error: %s\n" % e); ok = False
+    logf.write("[hosting] Auto-install finished (ok=%s): %s\n" % (ok, ", ".join(packages))); logf.flush()
+    return ok
+
+def auto_install_imports(proj, py):
+    pdir = os.path.join(DATA, proj)
+    logf = open(os.path.join(pdir, "run.log"), "a")
+    try:
+        mods, local = scan_imports(pdir)
+        wanted = set(m for m in mods if m not in STDLIB and m not in local and m not in sys.builtin_module_names)
+        missing = missing_modules(py, wanted)
+        if missing:
+            packages = []
+            for m in missing:
+                pkg = pip_name(m)
+                if pkg not in packages:
+                    packages.append(pkg)
+            logf.write("[hosting] Detected imports: %s\n" % ", ".join(sorted(wanted)))
+            pip_install(py, packages, logf)
+        else:
+            logf.write("[hosting] All imported libraries already available (no install needed).\n")
+        logf.flush()
+    except Exception as e:
+        try:
+            logf.write("[hosting] Auto-install scan error: %s\n" % e)
+        except Exception:
+            pass
+    finally:
+        logf.close()
+
+def ensure_venv(proj):
+    pdir = os.path.join(DATA, proj)
+    venv = os.path.join(pdir, ".venv")
+    py = os.path.join(venv, "bin", "python") if os.name != "nt" else os.path.join(venv, "Scripts", "python.exe")
+    logf = open(os.path.join(pdir, "run.log"), "a")
+    if not os.path.isfile(py):
+        logf.write("\n[hosting] Creating virtual environment...\n"); logf.flush()
+        r = subprocess.run([sys.executable, "-m", "venv", ".venv"], cwd=pdir, stdout=logf, stderr=logf)
+        if r.returncode != 0 or not os.path.isfile(py):
+            logf.write("[hosting] venv failed, using system python\n"); logf.close()
+            return sys.executable
+    logf.close()
+    req = os.path.join(pdir, "requirements.txt")
+    if os.path.isfile(req):
+        marker = os.path.join(pdir, ".venv", ".req_hash")
+        try:
+            h = hashlib.md5(open(req, 'rb').read()).hexdigest()
+        except Exception:
+            h = ""
+        old = ""
+        if os.path.isfile(marker):
+            try:
+                old = open(marker).read().strip()
+            except Exception:
+                old = ""
+        if h and h != old:
+            logf = open(os.path.join(pdir, "run.log"), "a")
+            logf.write("[hosting] Installing requirements.txt ...\n"); logf.flush()
+            subprocess.run([py, "-m", "pip", "install", "-r", "requirements.txt"], cwd=pdir, stdout=logf, stderr=logf)
+            logf.close()
+            try:
+                open(marker, "w").write(h)
+            except Exception:
+                pass
+    auto_install_imports(proj, py)
+    return py
+
+def venv_python(proj):
+    pdir = os.path.join(DATA, proj)
+    py = os.path.join(pdir, ".venv", "bin", "python") if os.name != "nt" else os.path.join(pdir, ".venv", "Scripts", "python.exe")
+    return py if os.path.isfile(py) else sys.executable
+
+def _launch(proj):
+    m = load_meta(proj); pdir = os.path.join(DATA, proj)
+    entry = m.get("entry") or find_entry(pdir)
+    if not entry:
+        return None
+    m["entry"] = entry
+    if not m.get("port"):
+        m["port"] = next_port()
+    py = venv_python(proj)
+    log = open(os.path.join(pdir, "run.log"), "a")
+    env = dict(os.environ); env["PORT"] = str(m["port"]); env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen([py, "-u", entry], cwd=pdir, stdout=log, stderr=subprocess.STDOUT,
+                            env=env, start_new_session=True)
+    try:
+        log.close()
+    except Exception:
+        pass
+    m["pid"] = proc.pid; m["stopped"] = False
+    save_meta(proj, m)
+    threading.Thread(target=_supervise, args=(proj, proc), daemon=True).start()
+    return proc
+
+def _supervise(proj, proc):
+    try:
+        proc.wait()
+    except Exception:
+        return
+    pdir = os.path.join(DATA, proj)
+    m = load_meta(proj)
+    if m.get("stopped") or m.get("pid") != proc.pid or not os.path.isdir(pdir):
+        return
+    if proc.returncode == 0:
+        m["pid"] = None; save_meta(proj, m); return
+    attempts = int(m.get("attempts") or 0)
+    tail = ""
+    try:
+        tail = open(os.path.join(pdir, "run.log"), errors="replace").read()[-12000:]
+    except Exception:
+        pass
+    mod = None
+    mm = re.findall(r"(?:ModuleNotFoundError|ImportError): No module named ['\"]([A-Za-z0-9_\.]+)['\"]", tail)
+    if mm:
+        mod = mm[-1].split(".")[0]
+    if not mod or attempts >= 12:
+        if attempts >= 12:
+            try:
+                with open(os.path.join(pdir, "run.log"), "a") as f:
+                    f.write("[hosting] Auto-restart stopped: max 12 attempts reached.\n")
+            except Exception:
+                pass
+        m["pid"] = None; save_meta(proj, m); return
+    pkg = pip_name(mod); py = venv_python(proj)
+    try:
+        with open(os.path.join(pdir, "run.log"), "a") as f:
+            f.write("[hosting] Runtime missing library '%s' -> auto-installing '%s' (attempt %d/12) and restarting...\n" % (mod, pkg, attempts + 1))
+            pip_install(py, [pkg], f)
+    except Exception:
+        pass
+    m = load_meta(proj)
+    if m.get("stopped"):
+        return
+    m["attempts"] = attempts + 1; m["pid"] = None; save_meta(proj, m)
+    _launch(proj)
+
+def start_project(proj):
+    if not valid_proj(proj):
+        return "project not found"
+    m = load_meta(proj); pdir = os.path.join(DATA, proj)
+    if m.get("pid") and proc_info(m.get("pid"))["running"]:
+        return "already running"
+    entry = m.get("entry") or find_entry(pdir)
+    if not entry:
+        return "no .py entry point found"
+    m["entry"] = entry; m["stopped"] = False; m["attempts"] = 0
+    if not m.get("port"):
+        m["port"] = next_port()
+    save_meta(proj, m)
+    ensure_venv(proj)
+    proc = _launch(proj)
+    return "started" if proc else "no .py entry point found"
+
+def stop_project(proj):
+    # Robust: stopping a missing/deleted project must never crash.
+    if not proj or "/" in proj or ".." in proj:
+        return "stopped"
+    pdir = os.path.join(DATA, proj)
+    if not os.path.isdir(pdir):
+        return "stopped"
+    m = load_meta(proj)
+    m["stopped"] = True
+    save_meta(proj, m)  # flag first, so the supervisor will not restart it
+    pid = m.get("pid")
+    if pid:
+        kill_process_tree(pid)
+    m = load_meta(proj); m["stopped"] = True; m["pid"] = None
+    save_meta(proj, m)
+    return "stopped"
+
+def stop_all_projects():
+    n = 0
+    for p in list_projects():
+        if p.get("running"):
+            n += 1
+        stop_project(p["name"])
+    return n
+
+# ---------- UI ----------
+CSS = """
+:root{--bg:#0a0f1c;--surface:#101827;--surface2:#0d1526;--border:#1e2a3f;--text:#e6edf7;--muted:#8b9bb4;--accent:#6366f1;--accent2:#06b6d4;--green:#10b981;--red:#ef4444;--orange:#f59e0b;--violet:#8b5cf6;--blue:#3b82f6}
+*{box-sizing:border-box}
+body{font-family:Inter,'Segoe UI',system-ui,-apple-system,Arial,sans-serif;background:radial-gradient(1000px 500px at 80% -10%,rgba(99,102,241,.16),transparent 60%),radial-gradient(800px 400px at 0% 0%,rgba(6,182,212,.10),transparent 55%),var(--bg);color:var(--text);margin:0;min-height:100vh;padding:28px 18px 40px;-webkit-font-smoothing:antialiased}
+.wrap{max-width:960px;margin:0 auto}
+.hero{display:flex;align-items:center;gap:16px;background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,0)),var(--surface);border:1px solid var(--border);border-radius:18px;padding:20px 24px;box-shadow:0 12px 32px rgba(0,0,0,.35);margin-bottom:20px}
+.hero h1{margin:0;font-size:23px;font-weight:700;letter-spacing:-.02em;color:#fff}
+.hero p{margin:5px 0 0;color:var(--muted);font-size:13.5px;line-height:1.5}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0)),var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px 22px;margin:16px 0;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.card h3{margin:0 0 12px;font-size:15px;font-weight:700;letter-spacing:.01em;color:#fff}
+a{color:#7dd3fc;text-decoration:none} a:hover{text-decoration:underline}
+.btn,button{border:1px solid transparent;padding:9px 16px;border-radius:10px;cursor:pointer;text-decoration:none;display:inline-block;margin:3px 2px;font-weight:600;font-size:13.5px;color:#fff;background:var(--accent);transition:all .15s ease;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.btn:hover,button:hover{filter:brightness(1.12);transform:translateY(-1px);text-decoration:none}
+.btn:active,button:active{transform:translateY(0)}
+.btn-blue{background:#2563eb} .btn-green{background:#059669}
+.btn-red{background:#dc2626} .btn-purple{background:#7c3aed}
+.btn-orange{background:#d97706} .btn-gray{background:#1f2b3f;border-color:#2b3b57;color:#cbd5e1}
+.btn-pink{background:linear-gradient(135deg,var(--accent),#4f46e5)}
+.badge{display:inline-block;padding:3px 11px;border-radius:999px;font-size:11.5px;font-weight:700;letter-spacing:.03em;color:#fff}
+.badge-run{background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(16,185,129,.4)} .badge-stop{background:rgba(239,68,68,.15);color:#f87171;border:1px solid rgba(239,68,68,.4)} .badge-web{background:rgba(59,130,246,.15);color:#60a5fa;border:1px solid rgba(59,130,246,.4)}
+pre{background:#05080f;color:#a5f3fc;padding:16px;border-radius:12px;overflow:auto;max-height:62vh;white-space:pre-wrap;border:1px solid var(--border);font-family:'JetBrains Mono',Consolas,monospace;font-size:12.5px;line-height:1.6}
+input[type=file],input[type=password],input[type=text]{padding:10px 12px;border-radius:10px;border:1px solid #2b3b57;background:var(--surface2);color:#fff;max-width:100%;font-size:14px;outline:none}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(99,102,241,.25)}
+table{width:100%;border-collapse:collapse} td,th{padding:10px 8px;border-bottom:1px solid var(--border);text-align:left;font-size:13.5px;word-break:break-all} th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+.warn{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.45);color:#fcd34d;padding:12px 16px;border-radius:12px;font-size:13.5px}
+.small{color:var(--muted);font-size:13px;line-height:1.6} .count{background:rgba(99,102,241,.2);color:#a5b4fc;border:1px solid rgba(99,102,241,.4);border-radius:999px;padding:2px 10px;font-weight:700;font-size:12px}
+@media(max-width:640px){body{padding:16px 10px 32px}.hero{padding:16px 18px}.hero h1{font-size:19px}.card{padding:16px}}
+"""
+
+def page(body, title="Python ZIP Hosting Panel"):
+    html_text = ("<!doctype html><html><head><meta charset='utf-8'>"
+                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                 "<title>" + escape(title) + "</title><style>" + CSS + "</style></head>"
+                 "<body><div class='wrap'><div class='hero'><h1>&#128013; Python ZIP Hosting Panel</h1>"
+                 "<p>Upload a ZIP &bull; Press Start &bull; Libraries install automatically &mdash; no requirements.txt needed for your bots!</p></div>"
+                 + body + "</div></body></html>")
+    return Response(html_text, mimetype="text/html")
+
+def authed():
+    return bool(session.get("auth"))
+
+# ---------- Routes ----------
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        if request.form.get("password", "") == ADMIN_PASSWORD:
+            session["auth"] = True
+            return redirect(url_for("dashboard"))
+        return page("<div class='card'><p style='color:#f87171'>&#10060; Wrong password.</p>"
+                    "<a class='btn btn-blue' href='/login'>Try Again</a></div>", "Login")
+    return page("<div class='card'><h3>&#128272; Admin Login</h3>"
+                "<form method='post' action='/login'>"
+                "<input type='password' name='password' placeholder='Admin password' required> "
+                "<button class='btn-green' type='submit'>Login</button></form></div>", "Login")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+@app.route("/")
+def dashboard():
+    if not authed():
+        return redirect(url_for("login"))
+    projects = list_projects(with_health=True)
+    running_n = sum(1 for p in projects if p["running"])
+    rows = ""
+    for p in projects:
+        badge = "<span class='badge badge-run'>&#9679; RUNNING</span>" if p["running"] else "<span class='badge badge-stop'>&#9679; STOPPED</span>"
+        web = ""
+        if p["running"]:
+            web = (" &nbsp;<span class='badge badge-web'>Web: HTTP " + str(p["health"]) + "</span>") if p["health"] else " &nbsp;<span class='badge badge-web'>Web: no HTTP response (bot / worker)</span>"
+        stats = ""
+        if p["running"]:
+            stats = " &middot; CPU: " + (("%.1f%%" % p["cpu"]) if p["cpu"] is not None else "-") + " &middot; RAM: " + ((str(p["ram_mb"]) + " MB") if p["ram_mb"] is not None else "-")
+        rows += (
+            "<div class='card'><b style='font-size:18px;color:#fff'>" + escape(p['name']) + "</b> &nbsp;" + badge + web +
+            " &nbsp;<span class='count'>" + str(p['files']) + " files</span><br>"
+            "<span class='small'>Entry point: " + escape(p['entry'] or '?') + " &middot; Port: " + str(p['port'] or '-') +
+            " &middot; PID: " + str(p['pid'] or '-') + stats + (" &middot; Created: " + escape(p['created']) if p['created'] else "") + "</span><br><br>"
+            "<a class='btn btn-green' href='/start?proj=" + quote(p["name"]) + "'>&#9654; Start</a>"
+            "<a class='btn btn-red' href='/stop?proj=" + quote(p["name"]) + "'>&#9209; Stop</a>"
+            "<a class='btn btn-orange' href='/restart?proj=" + quote(p["name"]) + "'>&#128260; Restart</a>"
+            "<a class='btn btn-blue' href='/logs?proj=" + quote(p["name"]) + "'>&#128220; Logs</a>"
+            "<a class='btn btn-purple' href='/files?proj=" + quote(p["name"]) + "'>&#128193; Files (" + str(p['files']) + ")</a>"
+            "<a class='btn btn-red' href='/delete?proj=" + quote(p["name"]) + "' onclick=\"return confirm('Delete this whole project?')\">&#128465; Delete Project</a></div>"
+        )
+    warn = "<div class='warn'>&#9888; You are using the default password 'admin123'. Set the ADMIN_PASSWORD environment variable to change it.</div>" if ADMIN_PASSWORD == "admin123" else ""
+    body = (
+        warn +
+        "<div class='card'><h3>&#128230; Upload a New Project (ZIP)</h3>"
+        "<form method='post' action='/upload' enctype='multipart/form-data'>"
+        "<input type='file' name='zip' accept='.zip' required> "
+        "<button class='btn-pink' type='submit'>Upload &amp; Extract</button></form>"
+        "<p class='small'>Put your Python files (for example main.py) inside the ZIP. "
+        "No requirements.txt is needed for your bot &mdash; just press Start and all required "
+        "libraries will be downloaded and installed automatically.</p></div>"
+        "<div class='card'><h3>&#128013; Upload a Python File Directly (.py)</h3>"
+        "<form method='post' action='/upload_py' enctype='multipart/form-data'>"
+        "<input type='file' name='pyfiles' accept='.py' multiple required> "
+        "<button class='btn-pink' type='submit'>Upload .py File</button></form>"
+        "<p class='small'>No ZIP needed &mdash; just choose your .py file (or several .py files for one bot). "
+        "A project is created automatically from the file name, then press Start. "
+        "Libraries install automatically.</p></div>"
+
+        "<div class='card'><h3>&#128202; Dashboard</h3>"
+        "<p class='small'>Total projects: <b>" + str(len(projects)) + "</b> &middot; Running bots: <b>" + str(running_n) + "</b></p>"
+        "<a class='btn btn-red' href='/stopall' onclick=\"return confirm('Stop ALL running bots?')\">&#9209; Stop All Bots</a> "
+        "<a class='btn btn-gray' href='/logout'>Logout</a></div>"
+        + (rows or "<div class='card'><p>No projects yet. Upload your first ZIP above!</p></div>")
+    )
+    return page(body)
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    if not authed():
+        return redirect(url_for("login"))
+    f = request.files.get("zip")
+    if not f or not f.filename:
+        return page("<div class='card'><p>No file was found in the upload.</p><a class='btn btn-gray' href='/'>Back</a></div>")
+    if not f.filename.lower().endswith(".zip"):
+        return page("<div class='card'><p>Please upload a .zip file only.</p><a class='btn btn-gray' href='/'>Back</a></div>")
+    proj = slugify(os.path.basename(f.filename)); pdir = os.path.join(DATA, proj)
+    os.makedirs(pdir, exist_ok=True)
+    zpath = os.path.join(pdir, "upload.zip")
+    f.save(zpath)
+    try:
+        with zipfile.ZipFile(zpath) as zf:
+            safe_extract(zf, pdir)
+    except Exception as e:
+        try:
+            os.remove(zpath)
+        except Exception:
+            pass
+        return page("<div class='card'><p>Extract failed: " + escape(str(e)) + "</p><a class='btn btn-gray' href='/'>Back</a></div>")
+    try:
+        os.remove(zpath)
+    except Exception:
+        pass
+    save_meta(proj, {"entry": find_entry(pdir), "port": next_port(), "pid": None, "stopped": True,
+                     "attempts": 0, "created": time.strftime("%Y-%m-%d %H:%M:%S")})
+    return redirect(url_for("dashboard"))
+
+@app.route("/upload_py", methods=["POST"])
+def upload_py():
+    if not authed():
+        return redirect(url_for("login"))
+    files = [f for f in request.files.getlist("pyfiles") if f and f.filename]
+    if not files:
+        return page("<div class='card'><p>No file was found in the upload.</p><a class='btn btn-gray' href='/'>Back</a></div>")
+    for f in files:
+        if not f.filename.lower().endswith(".py"):
+            return page("<div class='card'><p>Please upload .py files only.</p><a class='btn btn-gray' href='/'>Back</a></div>")
+    proj = slugify(os.path.basename(files[0].filename)); pdir = os.path.join(DATA, proj)
+    os.makedirs(pdir, exist_ok=True)
+    for f in files:
+        safe_name = re.sub(r'[^a-zA-Z0-9_.-]+', '_', os.path.basename(f.filename))
+        f.save(os.path.join(pdir, safe_name))
+    entry = find_entry(pdir) or re.sub(r'[^a-zA-Z0-9_.-]+', '_', os.path.basename(files[0].filename))
+    save_meta(proj, {"entry": entry, "port": next_port(), "pid": None, "stopped": True,
+                     "attempts": 0, "created": time.strftime("%Y-%m-%d %H:%M:%S")})
+    return redirect(url_for("dashboard"))
+
+@app.route("/start")
+def start():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if valid_proj(proj):
+        start_project(proj)
+    return redirect(url_for("dashboard"))
+
+@app.route("/stop")
+def stop():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    stop_project(proj)  # robust even if the project no longer exists
+    return redirect(url_for("dashboard"))
+
+@app.route("/restart")
+def restart():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if valid_proj(proj):
+        stop_project(proj); start_project(proj)
+    return redirect(url_for("dashboard"))
+
+@app.route("/delete")
+def delete():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if valid_proj(proj):
+        stop_project(proj); shutil.rmtree(os.path.join(DATA, proj), ignore_errors=True)
+    return redirect(url_for("dashboard"))
+
+@app.route("/stopall")
+def stopall():
+    if not authed():
+        return redirect(url_for("login"))
+    stop_all_projects()
+    return redirect(url_for("dashboard"))
+
+@app.route("/logs")
+def logs():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if not valid_proj(proj):
+        return redirect(url_for("dashboard"))
+    txt = ""
+    lf = os.path.join(DATA, proj, "run.log")
+    if os.path.isfile(lf):
+        try:
+            txt = open(lf, errors="replace").read()[-20000:]
+        except Exception:
+            txt = ""
+    return page("<h2 style='color:#fde68a'>&#128220; Logs &mdash; " + escape(proj) + "</h2>"
+                "<a class='btn btn-gray' href='/'>&larr; Back to Dashboard</a> "
+                "<a class='btn btn-blue' href='/logs?proj=" + quote(proj) + "'>&#128260; Refresh Logs</a>"
+                "<pre>" + escape(txt or "(no logs yet)") + "</pre>", "Logs - " + proj)
+
+@app.route("/files")
+def files():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if not valid_proj(proj):
+        return redirect(url_for("dashboard"))
+    flist = list_project_files(proj)
+    total_size = sum(f["size"] for f in flist)
+    trs = ""
+    for f in flist:
+        trs += ("<tr><td>" + escape(f["path"]) + "</td><td>" + fmt_size(f["size"]) + "</td><td>"
+                "<a class='btn btn-blue' href='/view?proj=" + quote(proj) + "&file=" + quote(f["path"]) + "'>View</a>"
+                "<a class='btn btn-red' href='/delfile?proj=" + quote(proj) + "&file=" + quote(f["path"]) + "' onclick=\"return confirm('Delete this file?')\">Delete</a>"
+                "</td></tr>")
+    return page("<h2 style='color:#fde68a'>&#128193; Files &mdash; " + escape(proj) + "</h2>"
+                "<a class='btn btn-gray' href='/'>&larr; Back to Dashboard</a>"
+                "<div class='card'><h3>&#128202; File Summary</h3>"
+                "<p>Total files: <span class='count'>" + str(len(flist)) + "</span> &middot; Total size: <b>" + fmt_size(total_size) + "</b></p></div>"
+                "<div class='card'><h3>&#10133; Add Files to This Project</h3>"
+                "<form method='post' action='/addfile?proj=" + quote(proj) + "' enctype='multipart/form-data'>"
+                "<input type='file' name='files' multiple required> "
+                "<button class='btn-green' type='submit'>Add Files</button></form>"
+                "<p class='small'>You can select one or more files. They will be added to this project immediately.</p></div>"
+                "<div class='card'><h3>&#128193; All Files</h3>"
+                + ("<table><tr><th>File Name</th><th>Size</th><th>Actions</th></tr>" + trs + "</table>" if flist else "<p>No files in this project yet.</p>")
+                + "</div>", "Files - " + proj)
+
+@app.route("/view")
+def view():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if not valid_proj(proj):
+        return redirect(url_for("dashboard"))
+    rel = unquote(request.args.get("file", ""))
+    target = safe_join(os.path.join(DATA, proj), rel)
+    if not target or not os.path.isfile(target):
+        return page("<div class='card'><p>File not found.</p><a class='btn btn-gray' href='/files?proj=" + quote(proj) + "'>&larr; Back to Files</a></div>")
+    try:
+        raw = open(target, "rb").read(200000)
+        txt = raw.decode("utf-8", errors="replace")
+        note = "<p class='small'>(Showing the first 200 KB only)</p>" if len(raw) >= 200000 else ""
+    except Exception as e:
+        txt = "Could not read file: %s" % e; note = ""
+    return page("<h2 style='color:#fde68a'>&#128196; " + escape(rel) + "</h2>"
+                "<a class='btn btn-gray' href='/files?proj=" + quote(proj) + "'>&larr; Back to Files</a>" + note +
+                "<pre>" + escape(txt) + "</pre>", "View - " + rel)
+
+@app.route("/delfile")
+def delfile():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if not valid_proj(proj):
+        return redirect(url_for("dashboard"))
+    rel = unquote(request.args.get("file", ""))
+    target = safe_join(os.path.join(DATA, proj), rel)
+    if target and os.path.isfile(target):
+        try:
+            os.remove(target)
+        except Exception:
+            pass
+    return redirect("/files?proj=" + quote(proj))
+
+@app.route("/addfile", methods=["POST"])
+def addfile():
+    if not authed():
+        return redirect(url_for("login"))
+    proj = unquote(request.args.get("proj", ""))
+    if not valid_proj(proj):
+        return redirect(url_for("dashboard"))
+    pdir = os.path.join(DATA, proj)
+    for f in request.files.getlist("files"):
+        if not f or not f.filename:
+            continue
+        target = safe_join(pdir, f.filename)
+        if not target or os.path.isdir(target):
+            continue
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        f.save(target)
+    return redirect("/files?proj=" + quote(proj))
+
+@app.errorhandler(413)
+def too_large(e):
+    return page("<div class='card'><p>Upload is too large (maximum 100 MB).</p><a class='btn btn-gray' href='/'>Back</a></div>"), 413
+
+# gunicorn entry point: `app` above. Direct run below.
+def _auto_resume():
+    # Bots that were RUNNING when the panel stopped start again by themselves.
+    time.sleep(2)
+    for p in list_projects():
+        try:
+            m = load_meta(p["name"])
+            if not m.get("stopped", True):
+                start_project(p["name"])
+        except Exception:
+            pass
+
+if __name__ == "__main__":
+    print("Python Hosting Panel (Flask) running on http://0.0.0.0:%d" % PANEL_PORT)
+    threading.Thread(target=_auto_resume, daemon=True).start()
+    app.run(host="0.0.0.0", port=PANEL_PORT, threaded=True)
